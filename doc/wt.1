@@ -6,17 +6,25 @@ wt \- git worktree manager powered by fzf
 .RI [ branch " [" start-point ]]
 .br
 .B wt
+.B \-
+.br
+.B wt
 .B pr
 .I number
 .br
 .B wt
 .B clean
+.RB [ \-\-list ]
 .RB [ \-\-prune ]
-.RB [ \-\-yes ]
+.RB [ \-\-older\-than
+.IR age ]
+.RB [ \-\-yes
+.RB [ \-\-idle ]]
 .br
 .B wt
+.RB [ \-f ]
 .B \-d
-.I branch
+.IR branch | path
 .br
 .B wt
 .B \-l
@@ -67,6 +75,13 @@ switches to the worktree for that branch, creating it if it doesn't exist.
 When a new branch is created, it starts at
 .I start-point
 (a commit, branch, or tag) if given, otherwise at the current HEAD.
+A branch that has no local copy but exists on a remote
+.RB ( origin
+first, otherwise the only remote that has it) is checked out tracking the
+remote branch instead of being created from HEAD.
+.PP
+.B "wt \-"
+switches back to the worktree you were in before the last switch.
 .SH COMMANDS
 .TP
 .BI "pr " number
@@ -88,7 +103,10 @@ List every worktree except the primary one with its disk usage, the time
 since the last git activity in it, and a verdict, safest first:
 .B safe
 (merged into the default branch or upstream gone, with nothing uncommitted;
-or its directory is already deleted),
+or its directory is already deleted; squash and rebase merges count as
+merged, checked against the local default branch and its
+.B origin
+copy),
 .B idle
 (not merged, nothing uncommitted; the branch is kept),
 .B untracked
@@ -127,6 +145,26 @@ With
 every
 .B safe
 worktree is removed without the interactive prompt — useful in scripts.
+Adding
+.B \-\-idle
+removes the
+.B idle
+ones too; their unmerged branches are kept.
+With
+.BI \-\-older\-than " age"
+only worktrees with no git activity for at least
+.I age
+are considered, where
+.I age
+is a number followed by
+.BR m ,
+.BR h ,
+.BR d ,
+or
+.B w
+(e.g.
+.BR 14d ;
+a bare number means days).
 .TP
 .BI "init " shell
 Print shell integration code for
@@ -140,14 +178,37 @@ See
 below.
 .SH OPTIONS
 .TP
-.BI \-d " branch"
+.BI \-d " branch\fR|\fPpath"
 Remove the worktree for
-.IR branch .
-The local branch is also deleted if it is fully merged; otherwise it is
-kept and a hint to force-delete it is printed.
-Removal forces past untracked files (such as build artifacts created by
-.B postCreate
-hooks) but refuses if tracked files have uncommitted changes.
+.IR branch ,
+or the one at
+.I path
+(the way to single out one of several detached worktrees).
+The local branch is also deleted if it is merged into the default branch,
+squash and rebase merges included; otherwise it is kept and a hint to
+force-delete it is printed. The commit each removed worktree and deleted
+branch pointed at is printed, with the command to restore the branch.
+Gitignored files (build output,
+.IR node_modules )
+and files made by
+.B copy
+and
+.B link
+hooks never block removal. Other untracked files would be lost, so
+.B wt
+lists them and asks first, or refuses when there is no terminal to ask on.
+Removal is refused if tracked files have uncommitted changes, or if a
+detached HEAD holds commits that are on no branch.
+If you are inside the worktree being removed, the shell wrapper moves you to
+the primary worktree.
+.TP
+.B \-f
+With
+.BR \-d ,
+remove the worktree even if it has uncommitted changes, untracked files,
+commits on no branch, or a failing
+.B preRemove
+hook.
 .TP
 .B \-l
 List all worktrees with their branch names and paths, marking the current
@@ -236,6 +297,17 @@ with the new worktree as the working directory. The environment variables
 and
 .B WT_SOURCE
 are available to the command.
+.TP
+.BI "preRemove " command
+Run
+.I command
+inside a worktree just before
+.B "wt \-d"
+or
+.B "wt clean"
+removes it, with the same environment variables \(em for stopping containers
+or dropping a per-worktree database. If the command fails, the worktree is
+kept.
 .PP
 Sources for
 .B copy
@@ -282,7 +354,7 @@ the branch name itself is preserved.
 .B WT_NO_HOOKS
 When set to any value, skip the
 .B .wtconfig
-.RB ( copy / link / postCreate )
+.RB ( copy / link / postCreate / preRemove )
 hooks for the current invocation.
 .TP
 .B WT_HERDR

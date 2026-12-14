@@ -7,6 +7,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `wt -` switches back to the worktree you were in before the last switch.
+- `wt clean --older-than <age>` (`30m`, `12h`, `14d`, `2w`) limits the report,
+  the picker, and `--yes` to worktrees with no git activity for that long.
+- `wt clean --yes --idle` also removes idle worktrees, keeping their unmerged
+  branches.
+- `preRemove` hooks in `.wtconfig` run inside a worktree before it is removed;
+  a failing hook keeps the worktree.
+- `wt -f -d` removes a worktree regardless of uncommitted changes, untracked
+  files, or commits on no branch.
+- `wt -d` accepts a worktree path as well as a branch, to single out one of
+  several detached worktrees.
+- Removal prints the commit the worktree was at and the command to restore a
+  deleted branch.
+- Completions offer remote branches and the new options.
+
+### Changed
+
+- `wt -d` and the picker's delete no longer silently delete untracked files
+  that aren't gitignored: they are listed and you are asked first, and without
+  a terminal the removal is refused. Gitignored files and files made by
+  `copy`/`link` hooks still never block removal.
+- Squash- and rebase-merged branches now count as merged, checked against the
+  local default branch and its `origin` copy: `wt clean` reports them as
+  `safe`, and removal deletes the branch.
+- `wt <branch>` checks out a branch that only exists on a remote, tracking it,
+  instead of creating a new branch of that name from HEAD.
+
+### Fixed
+
+- Deleting a detached worktree from the picker could remove a different
+  detached worktree than the highlighted one, and skipped the check for
+  commits on no branch.
+- `wt -d` on the worktree you are in left the shell in a deleted directory and
+  failed to delete the merged branch; it now moves you to the primary worktree.
+- A failed `git worktree remove` during `wt clean` was reported as removed.
+
 ## [0.7.0] - 2026-10-19
 
 ### Added

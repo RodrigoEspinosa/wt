@@ -122,3 +122,18 @@ teardown() {
   cd "$WT_BASE_DIR/feature-via-goto"
   [ "$(git rev-parse HEAD)" = "$start_commit" ]
 }
+
+@test "create_worktree tracks a branch that only exists on the remote" {
+  git init -q --bare "$TEST_TMP_DIR/origin.git"
+  git remote add origin "$TEST_TMP_DIR/origin.git"
+  git checkout -q -b teammate
+  git commit -q --allow-empty -m "teammate work"
+  git push -q origin teammate
+  git checkout -q -
+  git branch -q -D teammate
+
+  run create_worktree "teammate"
+  [ "$status" -eq 0 ]
+  [ "$(git -C "$WT_BASE_DIR/teammate" log -1 --format=%s)" = "teammate work" ]
+  [ "$(git -C "$WT_BASE_DIR/teammate" rev-parse --abbrev-ref '@{upstream}')" = "origin/teammate" ]
+}

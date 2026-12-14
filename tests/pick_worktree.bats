@@ -68,20 +68,20 @@ setup() {
   [[ "$output" == *"worktree path not found: /tmp/feature_not_exist"* ]]
 }
 
-@test "pick_worktree calls remove_worktree when ctrl-d is pressed" {
+@test "pick_worktree removes the highlighted worktree by path when ctrl-d is pressed" {
   fzf() {
     cat > /dev/null
-    printf '\nctrl-d\n  \tfeature\t/tmp/feature\t\n'
+    printf '\nctrl-d\n  \t(detached)\t/tmp/second\t\n'
   }
-  remove_worktree() {
-    echo "Called remove_worktree with $1"
+  remove_worktree_at() {
+    echo "Called remove_worktree_at with $1 $2"
   }
-  export -f fzf remove_worktree
+  export -f fzf remove_worktree_at
 
   run pick_worktree
 
   [ "$status" -eq 0 ]
-  [[ "$output" == *"Called remove_worktree with feature"* ]]
+  [[ "$output" == *"Called remove_worktree_at with /tmp/second (detached)"* ]]
 }
 
 @test "pick_worktree creates a worktree from the query when ctrl-n is pressed" {

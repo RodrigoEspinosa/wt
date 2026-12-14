@@ -207,3 +207,88 @@ unmerged_worktree() {
   [ ! -d "$WT_BASE_DIR/main" ]
   git show-ref --verify --quiet refs/heads/main
 }
+
+@test "a squash-merged worktree is safe and says so" {
+  create_worktree squashed > /dev/null
+  echo work > "$WT_BASE_DIR/squashed/work.txt"
+  git -C "$WT_BASE_DIR/squashed" add work.txt
+  git -C "$WT_BASE_DIR/squashed" commit -q -m "work"
+  git merge -q --squash squashed
+  git commit -q -m "squash work"
+
+  [ "$(verdict_of squashed)" = "safe" ]
+  [[ "$(clean_report)" == *"squash-merged into main"* ]]
+}
+
+@test "a branch with real unmerged changes is not mistaken for merged" {
+  create_worktree feat > /dev/null
+  echo work > "$WT_BASE_DIR/feat/work.txt"
+  git -C "$WT_BASE_DIR/feat" add work.txt
+  git -C "$WT_BASE_DIR/feat" commit -q -m "work"
+  [ "$(verdict_of feat)" = "idle" ]
+}
+
+@test "parse_age reads minutes, hours, days, and weeks" {
+  [ "$(parse_age 30m)" = 1800 ]
+  [ "$(parse_age 12h)" = 43200 ]
+  [ "$(parse_age 14d)" = 1209600 ]
+  [ "$(parse_age 2)" = 172800 ]
+  [ "$(parse_age 2w)" = 1209600 ]
+  run parse_age soon
+  [ "$status" -eq 1 ]
+}
+
+@test "clean_worktrees --older-than leaves recent worktrees alone" {
+  create_worktree merged > /dev/null
+
+  run clean_worktrees --yes --older-than 1d
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no worktrees untouched for 1d"* ]]
+  [ -d "$WT_BASE_DIR/merged" ]
+
+  run clean_worktrees --yes --older-than 0m
+  [ "$status" -eq 0 ]
+  [ ! -d "$WT_BASE_DIR/merged" ]
+}
+
+@test "clean_worktrees rejects a bad --older-than" {
+  run clean_worktrees --older-than soon
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"invalid age: soon"* ]]
+}
+
+@test "clean_worktrees --yes --idle also removes idle worktrees but keeps their branches" {
+  unmerged_worktree feat
+  create_worktree scratch > /dev/null
+  touch "$WT_BASE_DIR/scratch/notes.txt"
+
+  run clean_worktrees --yes --idle
+  [ "$status" -eq 0 ]
+  [ ! -d "$WT_BASE_DIR/feat" ]
+  git show-ref --verify --quiet refs/heads/feat
+  [ -d "$WT_BASE_DIR/scratch" ]
+}
+
+@test "a worktree that gained untracked files after the report is not removed" {
+  create_worktree merged > /dev/null
+  touch "$WT_BASE_DIR/merged/late.txt"
+
+  run clean_remove <<< "merged	$WT_BASE_DIR/merged	safe"
+  [ -f "$WT_BASE_DIR/merged/late.txt" ]
+
+  run clean_remove <<< "merged	$WT_BASE_DIR/merged	untracked"
+  [ ! -d "$WT_BASE_DIR/merged" ]
+}
+
+@test "wt - returns to the worktree you switched away from" {
+  create_worktree feat > /dev/null
+  run previous_worktree
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"no previous worktree"* ]]
+
+  run switch_to "$WT_BASE_DIR/feat"
+  [ "$status" -eq 0 ]
+  run previous_worktree
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"/main_repo" ]]
+}

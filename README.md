@@ -70,11 +70,14 @@ wt init fish | source
 wt                    # Interactive fuzzy picker
 wt my-feature         # Switch to branch worktree (creates if needed)
 wt my-feature main    # Create the branch from main if it doesn't exist
+wt -                  # Jump back to the worktree you were in before
 wt pr 123             # Check out GitHub PR #123 in a worktree
 wt clean              # Review worktrees (size, age, safety) and pick ones to remove
 wt clean --list       # Just print that report
 wt clean --prune --yes # Prune remotes, then remove every safe worktree non-interactively
-wt -d my-feature      # Remove a worktree
+wt clean --older-than 14d # Only worktrees untouched for two weeks
+wt -d my-feature      # Remove a worktree (asks before deleting untracked files)
+wt -f -d my-feature   # Remove it no matter what is in it
 wt -l                 # List worktrees (marks current `*`, dirty `!`, ahead/behind)
 ```
 
@@ -87,10 +90,11 @@ worktree, <kbd>ctrl-n</kbd> creates a worktree from whatever you've typed, and
 | Command           | Description                                        |
 | ----------------- | -------------------------------------------------- |
 | `wt`              | Launch fzf to fuzzy-pick a worktree                |
-| `wt <branch> [<start-point>]` | Switch to the worktree for `<branch>`, creating it if it doesn't exist. A new branch starts at `<start-point>` (commit, branch, or tag) if given |
+| `wt <branch> [<start-point>]` | Switch to the worktree for `<branch>`, creating it if it doesn't exist. A new branch starts at `<start-point>` (commit, branch, or tag) if given; a branch that only exists on a remote is checked out tracking it |
+| `wt -`            | Switch back to the worktree you were in before the last switch |
 | `wt pr <number>`  | Fetch a GitHub pull request and check it out in a worktree |
-| `wt clean [--list] [--prune] [--yes]` | Review every worktree's disk usage, last activity, and removal safety, and multi-select which to remove. `--list` prints the report only; `--prune` fetches/prunes remotes first; `--yes` removes every safe worktree without prompting |
-| `wt -d <branch>`  | Remove the worktree for `<branch>`, deleting the local branch too if it is fully merged |
+| `wt clean [--list] [--prune] [--older-than <age>] [--yes [--idle]]` | Review every worktree's disk usage, last activity, and removal safety, and multi-select which to remove. `--list` prints the report only; `--prune` fetches/prunes remotes first; `--older-than` keeps only worktrees untouched that long; `--yes` removes every safe worktree without prompting (and idle ones with `--idle`) |
+| `wt [-f] -d <branch\|path>` | Remove the worktree for `<branch>` (or at `<path>`), deleting the local branch too if it is merged or squash-merged. See [Removing worktrees](#removing-worktrees) |
 | `wt -l`           | List all worktrees, marking the current one (`*`), uncommitted changes (`!`), and ahead/behind upstream |
 | `wt init <shell>` | Print shell integration for bash, zsh, or fish     |
 | `wt -h`           | Show help                                          |
@@ -106,15 +110,33 @@ copy = .env                # copy a file/dir from the primary worktree
 copy = .env.local
 link = node_modules        # symlink instead of copy (good for big dirs)
 postCreate = pnpm install  # shell command run inside the new worktree
+preRemove = docker compose down  # shell command run inside a worktree before it is removed
 ```
 
 - `copy` / `link` / `postCreate` may each appear multiple times; they run in that order.
+- `preRemove` runs before `wt -d` or `wt clean` removes a worktree, with the same variables as `postCreate`. If it fails, the worktree is kept.
 - `baseDir = <path>` sets where this repo's worktrees live (relative paths resolve against the repo root, `~` expands to your home). `WT_BASE_DIR` overrides it.
 - `copy` and `link` sources are resolved against the **primary** worktree; missing sources are skipped with a notice.
 - `postCreate` runs with the new worktree as the working directory and can read `$WT_BRANCH`, `$WT_PATH`, and `$WT_SOURCE`.
 - All hook output goes to stderr, so the shell wrapper still `cd`s you in cleanly. Set `WT_NO_HOOKS=1` to skip hooks for one run.
 
-Because hooks leave untracked files behind, `wt -d` and `wt clean` force past **untracked** files when removing a worktree but still refuse to delete one with uncommitted changes to **tracked** files.
+### Removing worktrees
+
+`wt -d <branch>` (and <kbd>ctrl-d</kbd> in the picker) only deletes what can be recreated or recovered:
+
+- **Gitignored files** (`node_modules`, build output) and files made by `copy` / `link` hooks never block removal.
+- **Other untracked files** may be new work that was never staged. `wt` lists them and asks before deleting; without a terminal to ask on, it refuses.
+- **Uncommitted changes to tracked files** and **detached HEADs with commits on no branch** are refused.
+- `wt -f -d <branch>` removes the worktree regardless.
+
+The branch is deleted too when it is merged into the default branch. Squash and rebase merges count: `wt` checks whether the branch's combined change already exists on the default branch (locally or on `origin`). Every removal prints the commit it was at and the command to restore a deleted branch:
+
+```
+Removed worktree: fix-login (/repo/_worktrees/fix-login), HEAD was a0ff939
+Deleted branch: fix-login (squash-merged into origin/main; was a0ff939; undo with: git branch fix-login a0ff939)
+```
+
+Detached worktrees all show as `(detached)`, so remove one by path: `wt -d _worktrees/spike`. If you remove the worktree you are standing in, the shell wrapper moves you to the primary worktree.
 
 ### `wt pr`
 
@@ -134,9 +156,9 @@ dirty        52M  12m  agent/new-parser              3 uncommitted change(s)
 
 | Verdict     | Meaning | Removable |
 | ----------- | ------- | --------- |
-| `safe`      | Merged into the default branch or upstream gone, with nothing uncommitted; or the directory is already deleted | yes |
+| `safe`      | Merged into the default branch (squash and rebase merges included) or upstream gone, with nothing uncommitted; or the directory is already deleted | yes |
 | `idle`      | Not merged, nothing uncommitted. The worktree goes; the branch and its commits stay | yes |
-| `untracked` | Has untracked (not gitignored) files that removal would delete | yes |
+| `untracked` | Has untracked (not gitignored) files that removal would delete | yes, when you pick it |
 | `dirty`     | Uncommitted changes to tracked files | no |
 | `orphan`    | Detached HEAD with commits no branch or tag holds | no |
 | `locked`    | Locked with `git worktree lock` | no |
@@ -147,7 +169,8 @@ In the picker, `Tab` marks a worktree and `Ctrl-A` marks everything shown, so ty
 
 - `--list` prints the report without the picker (this is also what you get without fzf).
 - `--prune` runs `git fetch --all --prune` first, so branches whose upstream was deleted on the remote are detected as gone.
-- `--yes` (alias `--all`) skips the picker and removes every `safe` worktree. Handy for scripts and CI.
+- `--yes` (alias `--all`) skips the picker and removes every `safe` worktree. Handy for scripts and CI. Add `--idle` to remove `idle` worktrees too; their unmerged branches are kept.
+- `--older-than <age>` limits the report, the picker, and `--yes` to worktrees with no git activity for that long: `30m`, `12h`, `14d`, `2w`. For example, `wt clean --yes --idle --older-than 30d` sweeps up abandoned agent worktrees without touching recent ones.
 
 ### Shell integration
 
@@ -186,7 +209,7 @@ The preview pane on the right has two views, switched with `Tab`:
 | Variable      | Description                        | Default                  |
 | ------------- | ---------------------------------- | ------------------------ |
 | `WT_BASE_DIR` | Parent directory for new worktrees | `<repo>/_worktrees` |
-| `WT_NO_HOOKS` | When set, skip `.wtconfig` copy/link/postCreate hooks | _(unset)_ |
+| `WT_NO_HOOKS` | When set, skip `.wtconfig` copy/link/postCreate/preRemove hooks | _(unset)_ |
 | `WT_HERDR`    | Set to `workspace` to open worktrees as [herdr](#herdr) workspaces | _(unset)_ |
 
 When `WT_BASE_DIR` is not set, `wt` uses the `baseDir` key from `.wtconfig` if present, otherwise a `_worktrees/` directory at the root of the repository. Branch names with slashes (e.g. `rec/my-branch`) are flattened to a single directory (`_worktrees/rec-my-branch`); the branch itself keeps its original name. If two branches would flatten to the same directory (e.g. `rec/foo` and `rec-foo`), `wt` refuses to create the second rather than dropping you in the wrong worktree.

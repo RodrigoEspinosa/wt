@@ -44,9 +44,10 @@ spin() {
 usage() {
   cat <<EOF
 Usage: $PROG [<branch> [<start-point>]]
+       $PROG -
        $PROG pr <number>
-       $PROG clean [--list] [--prune] [--yes]
-       $PROG -d <branch>
+       $PROG clean [--list] [--prune] [--older-than <age>] [--yes [--idle]]
+       $PROG [-f] -d <branch|path>
        $PROG -l
        $PROG init <shell>
 
@@ -57,19 +58,26 @@ enter switches, ctrl-n creates a worktree from the typed name,
 ctrl-d/del deletes the highlighted one, and tab cycles the preview between
 an overview and the branch's diff against the default branch.
 With <branch>, switches to that worktree — creating it if it doesn't exist.
-A new branch starts at <start-point> if given (commit, branch, or tag).
+A new branch starts at <start-point> if given (commit, branch, or tag); a
+branch that only exists on a remote is checked out tracking it.
+"$PROG -" switches back to the worktree you were in before the last switch.
 
 Commands:
   pr <number>   Check out a GitHub pull request in a new worktree
   clean         Review every worktree with its disk usage, last activity, and
                 whether it is safe to remove, then pick which to remove
                 (fzf multi-select). --list prints the report only; --prune
-                fetches/prunes remotes first; --yes removes every safe one
+                fetches/prunes remotes first; --older-than <age> keeps only
+                worktrees untouched for that long (30m, 12h, 14d, 2w);
+                --yes removes every safe one, plus idle ones with --idle
   init <shell>  Print shell integration (bash, zsh, fish)
 
 Options:
-  -d <branch>   Remove the worktree for <branch> (deletes the local branch
-                too if it is fully merged)
+  -d <branch>   Remove the worktree for <branch>, or at a path (deletes the
+                local branch too if it is merged or squash-merged). Asks
+                before deleting untracked files; refuses uncommitted changes
+  -f            With -d: remove even with uncommitted changes, untracked
+                files, or commits on no branch
   -l            List worktrees (no fzf)
   -h            Show this help
   -v            Show version
@@ -83,14 +91,15 @@ Hooks:
     copy = .env                # copy file/dir from the primary worktree
     link = node_modules        # symlink from the primary worktree
     postCreate = pnpm install  # shell command run inside the new worktree
-  copy/link/postCreate may each appear multiple times. Set WT_NO_HOOKS=1 to skip.
+    preRemove = docker compose down  # run inside a worktree before removing it
+  Each may appear multiple times. Set WT_NO_HOOKS=1 to skip.
 
   A baseDir = <path> line in .wtconfig sets the worktree parent directory per
   repo (overridden by WT_BASE_DIR). Relative paths resolve against the repo root.
 
 Environment:
   WT_BASE_DIR   Parent directory for worktrees (default: <repo>/_worktrees)
-  WT_NO_HOOKS   When set, skip .wtconfig copy/link/postCreate hooks
+  WT_NO_HOOKS   When set, skip .wtconfig copy/link/postCreate/preRemove hooks
   WT_HERDR      Set to "workspace" to open worktrees as herdr workspaces
                 (only inside herdr) instead of cd'ing the current shell
 EOF
@@ -206,6 +215,48 @@ run_hooks() {
       printf '%s: postCreate hook failed (continuing)\n' "$PROG" >&2
     fi
   done < <(config_get postCreate)
+}
+
+# Run the .wtconfig preRemove commands inside a worktree that is about to be
+# removed (stop containers, drop a database). Returns non-zero as soon as one
+# fails, so the caller can keep the worktree.
+run_pre_remove() {
+  local branch="$1" wt_path="$2" src cmd
+  [ -n "${WT_NO_HOOKS:-}" ] && return 0
+  src="$(primary_worktree)"
+  while IFS= read -r cmd; do
+    [ -z "$cmd" ] && continue
+    printf '%s: preRemove: %s\n' "$PROG" "$cmd" >&2
+    ( cd "$wt_path" && WT_BRANCH="$branch" WT_PATH="$wt_path" WT_SOURCE="$src" \
+        bash -c "$cmd" ) </dev/null >&2 || return 1
+  done < <(config_get preRemove)
+}
+
+# Print the untracked, not-gitignored files in <path> that removing it would
+# destroy. Files the .wtconfig copy/link hooks put there are left out: they
+# came from the primary worktree, so nothing is lost with them.
+untracked_files() {
+  local wt_path="$1" managed
+  managed="$( { config_get copy; config_get link; } 2>/dev/null | sed 's@/*$@@')"
+  git -C "$wt_path" ls-files --others --exclude-standard 2>/dev/null |
+    M="$managed" awk '
+      BEGIN { n = split(ENVIRON["M"], m, "\n") }
+      {
+        for (i = 1; i <= n; i++)
+          if (m[i] != "" && ($0 == m[i] || index($0, m[i] "/") == 1)) next
+        print
+      }'
+}
+
+# Ask a yes/no question on the terminal. Without one (scripts, pipes, tests)
+# the answer is no, so nothing destructive happens unattended.
+confirm() {
+  { [ -t 0 ] && [ -t 2 ]; } || return 1
+  local reply
+  printf '%s [y/N] ' "$1" >&2
+  IFS= read -r reply || return 1
+  case "$reply" in y|Y|yes|YES) return 0 ;; esac
+  return 1
 }
 
 # --- core functions ---------------------------------------------------------
@@ -340,8 +391,9 @@ pick_worktree() {
   branch="$(printf '%s' "$item" | cut -f2)"
   wt_path="$(printf '%s' "$item" | cut -f3)"
 
+  # Remove by path, not by name: several detached worktrees share one label.
   if [ "$key" = "ctrl-d" ] || [ "$key" = "del" ]; then
-    remove_worktree "$branch"
+    remove_worktree_at "$wt_path" "$branch"
     return 0
   fi
 
@@ -379,11 +431,38 @@ create_worktree() {
   elif [ -n "$start_point" ]; then
     spin "Creating worktree $branch" git worktree add -b "$branch" "$wt_path" "$start_point"
   else
-    spin "Creating worktree $branch" git worktree add -b "$branch" "$wt_path"
+    # A branch that only exists on a remote is checked out tracking it, rather
+    # than shadowed by a new branch of the same name cut from HEAD.
+    local remote_ref
+    remote_ref="$(remote_branch "$branch")"
+    if [ -n "$remote_ref" ]; then
+      spin "Creating worktree $branch (tracking $remote_ref)" \
+        git worktree add --track -b "$branch" "$wt_path" "$remote_ref"
+    else
+      spin "Creating worktree $branch" git worktree add -b "$branch" "$wt_path"
+    fi
   fi
 
   run_hooks "$branch" "$wt_path"
   echo "$wt_path"
+}
+
+# Print the remote-tracking ref (e.g. origin/feat) that <branch> should track
+# when it has no local branch yet: the default remote's copy if it has one,
+# otherwise the only remote that does. Prints nothing when there is no such
+# ref or the choice is ambiguous.
+remote_branch() {
+  local branch="$1" remote refs
+  remote="$(default_remote)"
+  if [ -n "$remote" ] && git show-ref --verify --quiet "refs/remotes/$remote/$branch"; then
+    echo "$remote/$branch"
+    return 0
+  fi
+  refs="$(git for-each-ref --format='%(refname:short)' "refs/remotes/*/$branch" 2>/dev/null)"
+  if [ -n "$refs" ] && [ "$(printf '%s\n' "$refs" | wc -l | tr -d ' ')" = 1 ]; then
+    echo "$refs"
+  fi
+  return 0
 }
 
 get_worktree_path() {
@@ -407,32 +486,124 @@ goto_worktree() {
   fi
 }
 
+# Remove the worktree named by <target>: a branch, or the path of a worktree
+# (the only way to single out one of several detached worktrees).
 remove_worktree() {
-  local branch="$1"
-  local wt_path
+  local target="$1" force="${2:-}"
+  local list resolved row
 
-  wt_path=$(get_worktree_path "$branch")
-
-  if [ -z "$wt_path" ]; then
-    die "no worktree found for branch: $branch"
+  list="$(list_worktrees)"
+  row="$(printf '%s\n' "$list" | T="$target" awk -F'\t' '$1 == ENVIRON["T"]')"
+  if [ -z "$row" ]; then
+    resolved="$target"
+    [ -d "$target" ] && resolved="$(cd "$target" && pwd -P)"
+    row="$(printf '%s\n' "$list" |
+      T="$target" R="$resolved" awk -F'\t' '$2 == ENVIRON["T"] || $2 == ENVIRON["R"]')"
   fi
 
-  remove_worktree_at "$wt_path" "$branch"
+  [ -n "$row" ] || die "no worktree found for branch: $target"
+  if [ "$(printf '%s\n' "$row" | wc -l | tr -d ' ')" != 1 ]; then
+    die "several worktrees match '$target'; pass the path of the one to remove (see: $PROG -l)"
+  fi
+
+  remove_worktree_at "${row#*	}" "${row%%	*}" "$force"
+}
+
+# Print why <ref> counts as merged into the default branch, or return 1.
+# Checked against the local default branch and the remote's copy of it, since
+# pull requests land on the remote first. Beyond a plain merge this detects
+# squash and rebase merges, which leave the branch's own commits unmerged:
+#   - the branch's combined diff matches a commit on the default branch
+#     (git cherry on a throwaway squash of the branch), or
+#   - merging the branch into the default branch would change nothing.
+# WT_DEF may carry the default branch to save looking it up per call.
+merged_reason() {
+  local ref="$1" def="${WT_DEF:-}" tip t mb probe merged targets=()
+  [ -n "$def" ] || def="$(default_branch)"
+  [ -n "$def" ] || return 1
+  tip="$(git rev-parse --verify --quiet "$ref^{commit}")" || return 1
+
+  for t in "$def" "origin/$def"; do
+    git rev-parse --verify --quiet "$t^{commit}" >/dev/null && targets+=("$t")
+  done
+  [ ${#targets[@]} -gt 0 ] || return 1
+
+  for t in "${targets[@]}"; do
+    if git merge-base --is-ancestor "$tip" "$t" 2>/dev/null; then
+      echo "merged into $t"
+      return 0
+    fi
+  done
+
+  for t in "${targets[@]}"; do
+    mb="$(git merge-base "$t" "$tip" 2>/dev/null)" || continue
+    # Commits that add up to no change (empty, or self-reverting) carry no
+    # diff to look for; leave such a branch to the plain-merge check above.
+    [ "$(git rev-parse "$tip^{tree}")" = "$(git rev-parse "$mb^{tree}")" ] && continue
+    probe="$(GIT_AUTHOR_NAME=wt GIT_AUTHOR_EMAIL=wt@localhost \
+             GIT_COMMITTER_NAME=wt GIT_COMMITTER_EMAIL=wt@localhost \
+             git commit-tree "$tip^{tree}" -p "$mb" -m wt-probe 2>/dev/null)" || continue
+    case "$(git cherry "$t" "$probe" 2>/dev/null)" in
+      "- "*) echo "squash-merged into $t"; return 0 ;;
+    esac
+    # git merge-tree --write-tree needs git 2.38; older gits just skip this.
+    if merged="$(git merge-tree --write-tree "$t" "$tip" 2>/dev/null)" &&
+       [ "$merged" = "$(git rev-parse "$t^{tree}")" ]; then
+      echo "already in $t"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Remove the worktree at <path>, checked out on <branch> ("(detached)" if
-# none), then delete the branch if it is fully merged. A worktree whose
-# directory is already gone is pruned from git's records instead.
+# none), then delete the branch if it is merged (squash merges included). A
+# worktree whose directory is already gone is pruned from git's records instead.
+# <force> says how much the caller has already agreed to lose:
+#   ""         nothing — refuse uncommitted changes and orphaned commits, and
+#              ask (on a terminal) or refuse before deleting untracked files
+#   untracked  untracked files may go; the rest is still refused
+#   all        remove regardless (wt -f -d)
+# If the caller's shell sits inside the worktree, the primary worktree's path
+# is printed on stdout so the shell wrapper moves it somewhere that exists.
 remove_worktree_at() {
-  local wt_path="$1" branch="$2"
+  local wt_path="$1" branch="$2" force="${3:-}"
+  local head="" left="" hint="$branch"
+  [ "$branch" = "(detached)" ] && hint="\"$wt_path\""
 
-  # Refuse to remove a worktree with uncommitted *tracked* changes. Untracked
-  # files are expected (postCreate hooks build node_modules etc.), so we force
-  # past those — but never past unsaved edits to tracked files.
-  local tracked_dirty
-  tracked_dirty="$(git -C "$wt_path" status --porcelain --untracked-files=no 2>/dev/null || true)"
-  if [ -n "$tracked_dirty" ]; then
-    die "worktree has uncommitted changes: $wt_path (stash/commit them, or run: git worktree remove --force \"$wt_path\")"
+  if [ -d "$wt_path" ]; then
+    head="$(git -C "$wt_path" rev-parse --short HEAD 2>/dev/null || true)"
+
+    if [ "$force" != all ]; then
+      # Never drop unsaved edits to tracked files without an explicit -f.
+      local tracked_dirty
+      tracked_dirty="$(git -C "$wt_path" status --porcelain --untracked-files=no 2>/dev/null || true)"
+      if [ -n "$tracked_dirty" ]; then
+        die "worktree has uncommitted changes: $wt_path (stash/commit them, or force with: $PROG -f -d $hint)"
+      fi
+
+      # A detached HEAD holding commits no ref points to would lose them.
+      if [ "$branch" = "(detached)" ] && [ -n "$head" ] &&
+         [ -z "$(git -C "$wt_path" for-each-ref --contains HEAD --count=1 --format=x 2>/dev/null)" ]; then
+        die "detached HEAD has commits on no branch: $wt_path (keep them with: git branch <name> $head, or force with: $PROG -f -d $hint)"
+      fi
+    fi
+
+    # Gitignored files (node_modules, build output) and files the copy/link
+    # hooks made are expendable. Anything else untracked may be new work that
+    # was never staged, so it takes a yes or a force to delete it.
+    if [ -z "$force" ]; then
+      local untracked count
+      untracked="$(untracked_files "$wt_path")"
+      if [ -n "$untracked" ]; then
+        count="$(printf '%s\n' "$untracked" | wc -l | tr -d ' ')"
+        printf '%s: %s untracked file(s) in %s would be deleted:\n' "$PROG" "$count" "$wt_path" >&2
+        printf '%s\n' "$untracked" | head -n 10 | sed 's/^/  /' >&2
+        [ "$count" -gt 10 ] && printf '  ... and %s more\n' "$((count - 10))" >&2
+        confirm "Delete them and remove the worktree?" ||
+          die "worktree has $count untracked file(s): $wt_path (commit or move them, or force with: $PROG -f -d $hint)"
+      fi
+    fi
   fi
 
   # Don't pull a checkout out from under a herdr agent that is still busy in it.
@@ -443,22 +614,44 @@ remove_worktree_at() {
   fi
 
   if [ -d "$wt_path" ]; then
-    spin "Removing worktree $branch" git worktree remove --force "$wt_path"
+    if ! run_pre_remove "$branch" "$wt_path"; then
+      [ "$force" = all ] || die "preRemove hook failed; kept worktree: $wt_path (force with: $PROG -f -d $hint)"
+      printf '%s: preRemove hook failed (continuing, forced)\n' "$PROG" >&2
+    fi
+
+    # Step out of the worktree before deleting it: git can't run from a
+    # directory that no longer exists, and neither can the caller's shell.
+    local here
+    here="$(pwd -P 2>/dev/null || true)"
+    case "$here/" in
+      "$wt_path"/*)
+        left="$(primary_worktree)"
+        cd "$left" || die "cannot leave $wt_path for the primary worktree"
+        ;;
+    esac
+
+    spin "Removing worktree $branch" git worktree remove --force "$wt_path" ||
+      die "could not remove worktree: $wt_path"
   else
     git worktree prune
   fi
-  printf 'Removed worktree: %s (%s)\n' "$branch" "$wt_path" >&2
+  printf 'Removed worktree: %s (%s)%s\n' "$branch" "$wt_path" "${head:+, HEAD was $head}" >&2
 
   # Never delete the default branch, even when it is "merged" into HEAD.
   if [ "$branch" != "(detached)" ] && [ "$branch" != "$(default_branch)" ]; then
+    local tip reason
+    tip="$(git rev-parse --short --verify --quiet "refs/heads/$branch" || true)"
     if git branch -d "$branch" >/dev/null 2>&1; then
-      printf 'Deleted branch: %s\n' "$branch" >&2
+      printf 'Deleted branch: %s (was %s; undo with: git branch %s %s)\n' "$branch" "$tip" "$branch" "$tip" >&2
+    elif reason="$(merged_reason "refs/heads/$branch")" && git branch -D "$branch" >/dev/null 2>&1; then
+      printf 'Deleted branch: %s (%s; was %s; undo with: git branch %s %s)\n' "$branch" "$reason" "$tip" "$branch" "$tip" >&2
     else
       printf 'Kept branch %s (not fully merged; delete with: git branch -D %s)\n' "$branch" "$branch" >&2
     fi
   fi
 
   [ -n "$ws" ] && herdr_close_workspace "$ws"
+  [ -n "$left" ] && echo "$left"
   return 0
 }
 
@@ -529,11 +722,40 @@ herdr_close_workspace() {
   fi
 }
 
+# File recording the worktree last switched away from, shared by every worktree
+# of the repo (it lives in the common git dir).
+previous_file() {
+  local common
+  common="$(git rev-parse --git-common-dir 2>/dev/null)" || return 1
+  echo "$(cd "$common" && pwd)/wt-previous"
+}
+
+# Note the worktree we're in as the one "wt -" returns to, when about to switch
+# to a different one (<to>).
+remember_previous() {
+  local to="$1" cur file
+  cur="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+  { [ -n "$cur" ] && [ "$cur" != "$to" ]; } || return 0
+  file="$(previous_file)" || return 0
+  printf '%s\n' "$cur" > "$file" 2>/dev/null || true
+}
+
+# Print the worktree "wt -" should switch to.
+previous_worktree() {
+  local file prev=""
+  file="$(previous_file)" || die "no previous worktree"
+  [ -f "$file" ] && prev="$(cat "$file")"
+  [ -n "$prev" ] || die "no previous worktree"
+  [ -d "$prev" ] || die "previous worktree no longer exists: $prev"
+  echo "$prev"
+}
+
 # Hand a worktree path to the caller: open it in herdr when enabled, otherwise
 # print it for the shell wrapper to cd into. Falls back to printing if herdr fails.
 switch_to() {
   local wt_path="$1"
   [ -n "$wt_path" ] || return 0
+  remember_previous "$wt_path"
   if herdr_enabled; then
     herdr_open "$wt_path" && return 0
     printf '%s: herdr could not open %s; switching with cd instead\n' "$PROG" "$wt_path" >&2
@@ -648,7 +870,7 @@ preview_diff() {
 
 # Pick the remote to fetch PRs from: prefer "origin", else the first remote.
 default_remote() {
-  if git remote | grep -qx origin; then
+  if grep -qx origin <<< "$(git remote)"; then
     echo origin
   else
     git remote | head -1
@@ -705,11 +927,13 @@ default_branch() {
   git -C "$(primary_worktree)" symbolic-ref --quiet --short HEAD 2>/dev/null || true
 }
 
-# Classify one worktree for wt clean and print a raw row of eight tab-separated
-# fields: "<rank>\t<kb>\t<verdict>\t<size>\t<age>\t<branch>\t<path>\t<detail>".
+# Classify one worktree for wt clean and print a raw row of nine tab-separated
+# fields:
+#   "<rank>\t<kb>\t<verdict>\t<size>\t<age>\t<branch>\t<path>\t<detail>\t<secs>".
 # rank orders the verdicts from safest to riskiest; kb is the disk usage used to
-# sort within a verdict. Verdicts:
-#   safe       merged into the default branch or upstream gone, nothing
+# sort within a verdict; secs is the age in seconds ("-" when unknown), which
+# --older-than filters on. Verdicts:
+#   safe       merged (squash merges included) or upstream gone, nothing
 #              uncommitted — the worktree and (if merged) its branch go; or
 #              its directory is already deleted and only git's record remains
 #   idle       not merged, nothing uncommitted — the worktree goes, the branch
@@ -724,7 +948,7 @@ default_branch() {
 # clean_report.
 clean_row() {
   local branch="$1" path="$2"
-  local verdict="" detail="" rank kb=0 size="-" age="-" stamp agent tracked untracked
+  local verdict="" detail="" rank kb=0 size="-" age="-" secs="-" stamp agent tracked untracked
 
   if [ ! -d "$path" ]; then
     verdict="safe"; detail="directory already deleted"
@@ -734,18 +958,21 @@ clean_row() {
     # Last git activity in this worktree: its HEAD reflog, else the HEAD commit.
     stamp="$(git -C "$path" log -g -1 --format=%ct HEAD 2>/dev/null ||
              git -C "$path" log -1 --format=%ct 2>/dev/null || true)"
-    [ -n "$stamp" ] && age="$(human_age $((WT_NOW - stamp)))"
+    if [ -n "$stamp" ]; then
+      secs=$((WT_NOW - stamp))
+      age="$(human_age "$secs")"
+    fi
 
     agent="$(printf '%s\n' "${WT_AGENTS:-}" |
       P="$path" awk -F'\t' '$1 == ENVIRON["P"] { print $2; exit }')"
     tracked="$(git --no-optional-locks -C "$path" status --porcelain --untracked-files=no 2>/dev/null | wc -l | tr -d ' ')"
-    untracked="$(git -C "$path" ls-files --others --exclude-standard 2>/dev/null | wc -l | tr -d ' ')"
+    untracked="$(untracked_files "$path" | wc -l | tr -d ' ')"
 
     if [ "$path" = "${WT_CUR_TOP:-}" ]; then
       verdict="current"; detail="you are here"
     elif [ "$agent" = working ] || [ "$agent" = blocked ]; then
       verdict="busy"; detail="herdr agent $agent"
-    elif printf '%s\n' "${WT_LOCKED:-}" | grep -qxF -- "$path"; then
+    elif grep -qxF -- "$path" <<< "${WT_LOCKED:-}"; then
       verdict="locked"; detail="unlock with: git worktree unlock"
     elif [ "${tracked:-0}" != 0 ]; then
       verdict="dirty"; detail="$tracked uncommitted change(s)"
@@ -759,14 +986,16 @@ clean_row() {
 
   if [ -z "$verdict" ]; then
     local merged="" gone=""
-    printf '%s\n' "${WT_MERGED:-}" | grep -qxF -- "$branch" && merged=1
-    printf '%s\n' "${WT_GONE:-}" | grep -qxF -- "$branch" && gone=1
+    if [ "$branch" != "(detached)" ] && [ "$branch" != "${WT_DEF:-}" ]; then
+      merged="$(merged_reason "refs/heads/$branch" || true)"
+    fi
+    grep -qxF -- "$branch" <<< "${WT_GONE:-}" && gone=1
     if [ "$branch" = "${WT_DEF:-}" ]; then
       verdict="idle"; detail="default branch (kept)"
     elif [ -n "$merged" ] && [ -n "$gone" ]; then
-      verdict="safe"; detail="merged into $WT_DEF, upstream gone"
+      verdict="safe"; detail="$merged, upstream gone"
     elif [ -n "$merged" ]; then
-      verdict="safe"; detail="merged into $WT_DEF"
+      verdict="safe"; detail="$merged"
     elif [ -n "$gone" ]; then
       verdict="safe"; detail="upstream gone (branch kept unless merged)"
     elif [ "$branch" = "(detached)" ]; then
@@ -782,8 +1011,8 @@ clean_row() {
     untracked) rank=2 ;;
     *)         rank=3 ;;
   esac
-  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-    "$rank" "${kb:-0}" "$verdict" "$size" "$age" "$branch" "$path" "$detail"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$rank" "${kb:-0}" "$verdict" "$size" "$age" "$branch" "$path" "$detail" "$secs"
 }
 
 # Format a size in kilobytes for display: 812K, 34M, 1.2G.
@@ -813,17 +1042,17 @@ clean_report() {
   # GNU xargs runs its command once even on empty input, so stop here.
   [ -z "$list" ] && return 0
 
-  export WT_CUR_TOP WT_AGENTS WT_DEF WT_MERGED WT_GONE WT_LOCKED WT_NOW
+  export WT_CUR_TOP WT_AGENTS WT_DEF WT_GONE WT_LOCKED WT_NOW
   WT_CUR_TOP="$(git rev-parse --show-toplevel 2>/dev/null || true)"
   WT_AGENTS="$(herdr_agent_statuses)"
   WT_DEF="$(default_branch)"
-  WT_MERGED="$(git branch --merged "$WT_DEF" --format='%(refname:short)' 2>/dev/null || true)"
   WT_GONE="$(git for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads |
                awk '$2 == "[gone]" { print $1 }')"
   WT_LOCKED="$(git worktree list --porcelain |
                  awk '/^worktree / { path = substr($0, 10) } /^locked/ { print path }')"
   WT_NOW="$(date +%s)"
-  export -f clean_row human_size human_age
+  export -f clean_row human_size human_age merged_reason default_branch \
+    untracked_files config_get config_path primary_worktree
 
   jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
   printf '%s\n' "$list" |
@@ -854,21 +1083,39 @@ clean_summary() {
 # Turn raw clean_report rows into aligned display rows for fzf, keeping the
 # branch, path, and verdict in their own fields after the display text.
 clean_display() {
-  while IFS=$'\t' read -r _ _ verdict size age branch path detail; do
+  while IFS=$'\t' read -r _ _ verdict size age branch path detail _; do
     printf '%-9s %6s %4s  %-32s %s\t%s\t%s\t%s\n' \
       "$verdict" "$size" "$age" "$branch" "$detail" "$branch" "$path" "$verdict"
   done
 }
 
+# Print the number of seconds in an age like 30m, 12h, 14d, or 2w (a bare
+# number means days), or return 1 if it isn't one.
+parse_age() {
+  local n="${1%[smhdw]}" unit
+  unit="${1#"$n"}"
+  case "$n" in ''|*[!0-9]*) return 1 ;; esac
+  case "$unit" in
+    s)    echo "$n" ;;
+    m)    echo $((n * 60)) ;;
+    h)    echo $((n * 3600)) ;;
+    d|'') echo $((n * 86400)) ;;
+    w)    echo $((n * 604800)) ;;
+  esac
+}
+
 # Remove the worktrees in raw rows on stdin, skipping verdicts that must not be
 # removed. Each removal runs in a subshell so one failure (die) doesn't stop
-# the rest.
+# the rest. Picking an "untracked" row is consent to delete its untracked
+# files; any other row that has grown some since the report is refused.
 clean_remove() {
   while IFS=$'\t' read -r branch path verdict; do
     [ -z "$path" ] && continue
     case "$verdict" in
-      safe|idle|untracked)
-        ( remove_worktree_at "$path" "$branch" ) || true ;;
+      untracked)
+        ( remove_worktree_at "$path" "$branch" untracked ) </dev/null || true ;;
+      safe|idle)
+        ( remove_worktree_at "$path" "$branch" ) </dev/null || true ;;
       *)
         printf '%s: skipped %s (%s)\n' "$PROG" "$branch" "$verdict" >&2 ;;
     esac
@@ -876,16 +1123,23 @@ clean_remove() {
 }
 
 clean_worktrees() {
-  local do_prune="" assume_yes="" list_only=""
+  local do_prune="" assume_yes="" list_only="" with_idle="" older="" min_age=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --prune)            do_prune=1 ;;
       -y|--yes|--all)     assume_yes=1 ;;
       -l|--list)          list_only=1 ;;
-      *)                  die "unknown clean option: $1 (use --list, --prune, --yes)" ;;
+      --idle)             with_idle=1 ;;
+      --older-than=*)     older="${1#*=}" ;;
+      --older-than)       [ $# -ge 2 ] || die "--older-than needs an age (e.g. 14d)"
+                          shift; older="$1" ;;
+      *)                  die "unknown clean option: $1 (use --list, --prune, --older-than <age>, --yes, --idle)" ;;
     esac
     shift
   done
+  if [ -n "$older" ]; then
+    min_age="$(parse_age "$older")" || die "invalid age: $older (use e.g. 30m, 12h, 14d, 2w)"
+  fi
 
   # --prune refreshes remote-tracking refs first so "upstream gone" is accurate.
   if [ -n "$do_prune" ]; then
@@ -902,12 +1156,27 @@ clean_worktrees() {
     return 0
   fi
 
+  # --older-than keeps worktrees with no git activity for at least that long.
+  # Ones whose directory is already gone have no age and always stay listed.
+  if [ -n "$min_age" ]; then
+    local kept
+    kept="$(awk -F'\t' -v min="$min_age" '$9 == "-" || $9 + 0 >= min' "$rows")"
+    if [ -z "$kept" ]; then
+      rm -f "$rows"
+      printf '%s: nothing to clean — no worktrees untouched for %s\n' "$PROG" "$older" >&2
+      return 0
+    fi
+    printf '%s\n' "$kept" > "$rows"
+  fi
+
   local summary
   summary="$(clean_summary < "$rows")"
 
-  # --yes removes every safe worktree without prompting (handy for scripts).
+  # --yes removes every safe worktree without prompting (handy for scripts);
+  # --idle adds the idle ones, whose unmerged branches are kept.
   if [ -n "$assume_yes" ]; then
-    awk -F'\t' '$3 == "safe" { print $6 "\t" $7 "\t" $3 }' "$rows" | clean_remove
+    awk -F'\t' -v idle="$with_idle" \
+      '$3 == "safe" || (idle != "" && $3 == "idle") { print $6 "\t" $7 "\t" $3 }' "$rows" | clean_remove
     rm -f "$rows"
     return 0
   fi
@@ -981,12 +1250,12 @@ _wt() {
   esac
 
   if [[ "${COMP_WORDS[1]}" == clean ]]; then
-    COMPREPLY=($(compgen -W "--list --prune --yes" -- "$cur"))
+    COMPREPLY=($(compgen -W "--list --prune --older-than --yes --idle" -- "$cur"))
   elif [[ "$cur" == -* ]]; then
-    COMPREPLY=($(compgen -W "-d -l -h -v" -- "$cur"))
+    COMPREPLY=($(compgen -W "-d -f -l -h -v" -- "$cur"))
   else
     local branches
-    branches="$(git branch --format='%(refname:short)' 2>/dev/null)"
+    branches="$(git for-each-ref --format='%(refname:lstrip=2)' refs/heads 2>/dev/null; git for-each-ref --format='%(refname:lstrip=3)' refs/remotes 2>/dev/null | grep -vx HEAD)"
     COMPREPLY=($(compgen -W "$branches pr clean" -- "$cur"))
   fi
 }
@@ -999,11 +1268,12 @@ SHELL
 _wt() {
   local -a branches worktrees shells opts
   shells=(bash zsh fish)
-  opts=(-d -l -h -v)
+  opts=(-d -f -l -h -v)
 
   _arguments -s \
     '(-d -l -h -v)1:command:(init pr clean)' \
     '-d[Remove worktree]:branch:->worktrees' \
+    '-f[Force removal]' \
     '-l[List worktrees]' \
     '-h[Show help]' \
     '-v[Show version]' \
@@ -1020,9 +1290,11 @@ _wt() {
         _describe 'shell' shells
       elif [[ "${words[2]}" == "clean" ]]; then
         _values 'clean option' '--list[print the report only]' \
-          '--prune[fetch and prune remotes first]' '--yes[remove every safe worktree]'
+          '--prune[fetch and prune remotes first]' '--yes[remove every safe worktree]' \
+          '--idle[with --yes, remove idle worktrees too]' \
+          '--older-than[only worktrees untouched this long, e.g. 14d]'
       else
-        branches=(${(f)"$(git branch --format='%(refname:short)' 2>/dev/null)"})
+        branches=(${(fu)"$(git for-each-ref --format='%(refname:lstrip=2)' refs/heads 2>/dev/null; git for-each-ref --format='%(refname:lstrip=3)' refs/remotes 2>/dev/null | grep -vx HEAD)"})
         _describe 'branch' branches
       fi
       ;;
@@ -1055,6 +1327,7 @@ complete -e -c wt
 
 # Flags
 complete -c wt -s d -x -d 'Remove worktree' -a '(git worktree list --porcelain 2>/dev/null | string match -r "^branch refs/heads/(.*)" | string replace -r "^branch refs/heads/" "")'
+complete -c wt -s f -d 'Force removal'
 complete -c wt -s l -d 'List worktrees'
 complete -c wt -s h -d 'Show help'
 complete -c wt -s v -d 'Show version'
@@ -1066,9 +1339,11 @@ complete -c wt -n "__fish_seen_subcommand_from init" -x -a "bash zsh fish"
 complete -c wt -n "__fish_seen_subcommand_from clean" -l list -d 'Print the report only'
 complete -c wt -n "__fish_seen_subcommand_from clean" -l prune -d 'Fetch and prune remotes first'
 complete -c wt -n "__fish_seen_subcommand_from clean" -l yes -d 'Remove every safe worktree'
+complete -c wt -n "__fish_seen_subcommand_from clean" -l idle -d 'With --yes, remove idle worktrees too'
+complete -c wt -n "__fish_seen_subcommand_from clean" -l older-than -x -d 'Only worktrees untouched this long (14d)'
 
 # Default: branch names
-complete -c wt -n "not __fish_seen_subcommand_from init pr clean; and not __fish_is_switch" -x -a '(git branch --format="%(refname:short)" 2>/dev/null)'
+complete -c wt -n "not __fish_seen_subcommand_from init pr clean; and not __fish_is_switch" -x -a '(git for-each-ref --format="%(refname:lstrip=2)" refs/heads 2>/dev/null; git for-each-ref --format="%(refname:lstrip=3)" refs/remotes 2>/dev/null | string match -v HEAD)'
 SHELL
       ;;
     *)
@@ -1083,6 +1358,7 @@ main() {
   local mode=""
   local branch=""
   local start_point=""
+  local force=""
   local OPTIND
 
   # Handle subcommands before getopts
@@ -1117,9 +1393,10 @@ main() {
       ;;
   esac
 
-  while getopts ":d:lhv" opt; do
+  while getopts ":d:flhv" opt; do
     case "$opt" in
       d) mode="delete"; branch="$OPTARG" ;;
+      f) force="all" ;;
       l) mode="list" ;;
       h) usage ;;
       v) echo "$PROG $VERSION"; exit 0 ;;
@@ -1150,11 +1427,15 @@ main() {
       ;;
     goto)
       local target
-      target="$(goto_worktree "$branch" "$start_point")" || return $?
+      if [ "$branch" = "-" ]; then
+        target="$(previous_worktree)" || return $?
+      else
+        target="$(goto_worktree "$branch" "$start_point")" || return $?
+      fi
       switch_to "$target"
       ;;
     delete)
-      remove_worktree "$branch"
+      remove_worktree "$branch" "$force"
       ;;
     list)
       annotate_worktrees | while IFS=$'\t' read -r flags branch path ab agent; do
