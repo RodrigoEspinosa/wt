@@ -51,3 +51,21 @@ SH
   [ "$status" -eq 1 ]
   [[ "$output" == *"unsupported shell: powershell"* ]]
 }
+
+@test "bash completion never evaluates a branch name" {
+  local repo="$BATS_TEST_TMPDIR/repo"
+  git init -q -b main "$repo"
+  cd "$repo"
+  git -c user.name=t -c user.email=t@t commit -q --allow-empty -m initial
+  git branch 'x$(touch${IFS}pwned)'
+
+  eval "$(shell_init bash)"
+  COMP_WORDS=(wt x) COMP_CWORD=1
+  _wt
+  [ ! -e pwned ]
+  [ "${COMPREPLY[0]}" = 'x\$\(touch\$\{IFS\}pwned\)' ]
+
+  COMP_WORDS=(wt ma) COMP_CWORD=1
+  _wt
+  [ "${COMPREPLY[0]}" = "main" ]
+}
