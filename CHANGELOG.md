@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-15
+
 ### Added
 
 - `wt -` switches back to the worktree you were in before the last switch.
@@ -44,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `wt -d` on the worktree you are in left the shell in a deleted directory and
   failed to delete the merged branch; it now moves you to the primary worktree.
 - A failed `git worktree remove` during `wt clean` was reported as removed.
+
+### Security
+
+- Bash completion no longer shell-expands branch names, so a branch named
+  like `$(cmd)` is not executed when completing.
 
 ## [0.7.0] - 2026-10-19
 
@@ -230,7 +237,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Extracted a common worktree path lookup function (#1).
 - Expanded the README with a demo gif, uninstall, and requirements.
 
-[Unreleased]: https://github.com/RodrigoEspinosa/wt/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/RodrigoEspinosa/wt/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/RodrigoEspinosa/wt/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/RodrigoEspinosa/wt/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/RodrigoEspinosa/wt/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/RodrigoEspinosa/wt/compare/v0.5.1...v0.6.0
